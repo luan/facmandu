@@ -104,6 +104,8 @@ script.on_nth_tick(30, function()
         assert(storage.provider.get_item_count("iron-plate") == 0)
         assert(storage.foreign.get_item_count("iron-plate") == 0, "Foreign force received items")
         assert(storage.second.surface.count_entities_filtered {type = "logistic-robot"} == 0, "Unpowered platform spawned robots")
+        -- Created during on_init, so only discovery without events can cover it.
+        assert(storage.second.surface.count_entities_filtered {name = "platform-logistics-port"} > 0, "Starter pack platform has no cells")
         record("delivery_and_quality", {iron = 1000, rareCopper = 50, peakRobots = storage.peak_robots})
         storage.power.power_production = 0
         storage.power.energy = 0
@@ -162,7 +164,11 @@ script.on_nth_tick(30, function()
       record("reader_live_updates", true)
       local port = surface.find_entities_filtered {name = "platform-logistics-port"}[1]
       local p = port.position
-      tiles(surface, math.floor(p.x), math.floor(p.y), math.floor(p.x), math.floor(p.y), "empty-space")
+      -- Asteroid damage destroys foundation without raising tile events.
+      -- Without stock in the hub the platform cannot rebuild it and raise a build event.
+      platform.hub.remove_item {name = "space-platform-foundation", count = 1000000}
+      platform.damage_tile {position = {math.floor(p.x), math.floor(p.y)}, damage = 1000}
+      assert(surface.get_tile(p).name == "empty-space")
       storage.stage = "foundation_removed"
       storage.started = game.tick
     elseif storage.stage == "foundation_removed" and elapsed >= 660 then

@@ -37,19 +37,12 @@ local function remove_port(port, hub)
     port.destroy()
     return true
   end
-  -- A full hub must not delete player-owned stock; retry on the next scan.
+  -- A full hub must not delete player-owned stock; the caller retries.
   return false
 end
 
-local function reconcile_chunk(surface, x, y)
-  if not surface.platform or not surface.platform.hub then
-    return
-  end
-  local ports = storage.platform_ports[surface.index]
-  if not ports then
-    ports = {}
-    storage.platform_ports[surface.index] = ports
-  end
+-- Callers pass a platform surface with a hub and its ports table.
+local function reconcile_chunk(surface, ports, x, y)
   local key = chunk_key(x, y)
   local port = ports[key]
   local tiles = surface.find_tiles_filtered {
@@ -59,10 +52,8 @@ local function reconcile_chunk(surface, x, y)
   }
   if not tiles[1] then
     -- Flying robots retain their cargo and can return to the remaining cells.
-    if port and port.valid then
-      if not remove_port(port, surface.platform.hub) then
-        return
-      end
+    if port and port.valid and not remove_port(port, surface.platform.hub) then
+      return
     end
     ports[key] = nil
     return
@@ -86,11 +77,12 @@ local function reconcile_chunk(surface, x, y)
   ports[key] = port
 end
 
+-- Visits every generated chunk, so it runs once per platform, never on a timer.
 local function scan_surface(surface)
-  if surface.platform then
-    for chunk in surface.get_chunks() do
-      reconcile_chunk(surface, chunk.x, chunk.y)
-    end
+  local ports = storage.platform_ports[surface.index] or {}
+  storage.platform_ports[surface.index] = ports
+  for chunk in surface.get_chunks() do
+    reconcile_chunk(surface, ports, chunk.x, chunk.y)
   end
 end
 
@@ -99,7 +91,7 @@ local function initialize()
   storage.foundation_names = foundations()
   -- Recover existing cells without replacing their inventories or robot jobs.
   for _, surface in pairs(game.surfaces) do
-    if surface.platform then
+    if surface.platform and surface.platform.hub then
       local ports = storage.platform_ports[surface.index] or {}
       storage.platform_ports[surface.index] = ports
       for _, port in pairs(surface.find_entities_filtered {name = PORT}) do
@@ -112,7 +104,9 @@ end
 
 local function tiles_changed(event)
   local surface = game.surfaces[event.surface_index]
-  if not surface or not surface.platform then
+  local ports = storage.platform_ports[event.surface_index]
+  -- Platforms not scanned yet are discovered by the one-second pass.
+  if not ports or not surface or not surface.platform or not surface.platform.hub then
     return
   end
   local chunks = {}
@@ -122,23 +116,15 @@ local function tiles_changed(event)
     local key = chunk_key(x, y)
     if not chunks[key] then
       chunks[key] = true
-      reconcile_chunk(surface, x, y)
+      reconcile_chunk(surface, ports, x, y)
     end
   end
 end
 
 script.on_init(initialize)
 script.on_configuration_changed(initialize)
-script.on_event(defines.events.on_surface_created, function(event)
-  scan_surface(game.surfaces[event.surface_index])
-end)
 script.on_event(defines.events.on_surface_deleted, function(event)
   storage.platform_ports[event.surface_index] = nil
-end)
-script.on_event(defines.events.on_space_platform_built_entity, function(event)
-  if event.entity.type == "space-platform-hub" then
-    scan_surface(event.entity.surface)
-  end
 end)
 script.on_event({
   defines.events.on_space_platform_built_tile,
@@ -150,20 +136,24 @@ script.on_event({
   defines.events.script_raised_set_tiles,
 }, tiles_changed)
 
--- Also reconcile script-created platforms and foundation lost to asteroid damage.
-script.on_nth_tick(600, function()
-  for _, surface in pairs(game.surfaces) do
-    scan_surface(surface)
-  end
-end)
-
 script.on_nth_tick(60, function()
   local seen = {}
-  for surface_index, ports in pairs(storage.platform_ports) do
-    local surface = game.surfaces[surface_index]
-    if surface and surface.platform and surface.platform.hub then
+  for _, surface in pairs(game.surfaces) do
+    local surface_index = surface.index
+    if surface.platform and surface.platform.hub then
+      -- Starter packs raise no tile events, and none at all during on_init.
+      if not storage.platform_ports[surface_index] then
+        scan_surface(surface)
+      end
+      local ports = storage.platform_ports[surface_index]
       for key, port in pairs(ports) do
-        if port.valid then
+        -- Asteroids destroy foundation without tile events. This also retries
+        -- ports kept over empty space because the hub was full.
+        if port.valid and not surface.get_tile(port.position).prototype.is_foundation then
+          reconcile_chunk(surface, ports, math.floor(port.position.x / 32), math.floor(port.position.y / 32))
+          port = ports[key]
+        end
+        if port and port.valid then
           port.force = surface.platform.force
           local cell = port.logistic_cell
           local network = cell and cell.logistic_network
@@ -199,8 +189,8 @@ script.on_nth_tick(60, function()
           ports[key] = nil
         end
       end
-    else
-      for _, port in pairs(ports) do
+    elseif storage.platform_ports[surface_index] then
+      for _, port in pairs(storage.platform_ports[surface_index]) do
         if port.valid then
           port.destroy()
         end
