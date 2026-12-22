@@ -1,0 +1,79 @@
+name: Publish mod
+# Run by hand to upload one mod from factorio-mod/ to the Factorio mod portal at the
+# version in its info.json. Needs a FACTORIO_API_KEY repository secret with the
+# "ModPortal: Upload Mods" scope.
+on:
+  workflow_dispatch:
+    inputs:
+      mod:
+        description: Mod folder under factorio-mod/
+        required: true
+        type: choice
+        options:
+          - automatic-platform-logistics
+          - k2so-vulcanus-start-compat
+permissions:
+  contents: read
+concurrency:
+  group: publish-mod-${{ inputs.mod }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Package
+        id: package
+        env:
+          MOD_DIR: factorio-mod/${{ inputs.mod }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+          root = Path(os.environ['MOD_DIR'])
+          info = json.loads((root / 'info.json').read_text())
+          prefix = f"{info['name']}_{info['version']}"
+          Path('dist').mkdir(exist_ok=True)
+          destination = Path('dist') / f'{prefix}.zip'
+          with ZipFile(destination, 'w') as archive:
+              for source in sorted(root.rglob('*')):
+                  relative = source.relative_to(root)
+                  if not source.is_file() or any(part.startswith('.') for part in relative.parts):
+                      continue
+                  # Fixed timestamps keep the archive reproducible.
+                  entry = ZipInfo(f'{prefix}/{relative.as_posix()}', date_time=(2020, 1, 1, 0, 0, 0))
+                  entry.compress_type = ZIP_DEFLATED
+                  entry.external_attr = 0o100644 << 16
+                  archive.writestr(entry, source.read_bytes())
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f"name={info['name']}\nversion={info['version']}\nzip={destination}\n")
+          print(destination)
+          PY
+      - name: Upload to the mod portal
+        env:
+          FACTORIO_API_KEY: ${{ secrets.FACTORIO_API_KEY }}
+          NAME: ${{ steps.package.outputs.name }}
+          VERSION: ${{ steps.package.outputs.version }}
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          test -n "$FACTORIO_API_KEY" || { echo "::error::Add the FACTORIO_API_KEY repository secret first."; exit 1; }
+          if curl -sSf "https://mods.factorio.com/api/mods/$NAME" | jq -e --arg v "$VERSION" '.releases[]? | select(.version == $v)' > /dev/null; then
+            echo "$NAME $VERSION is already on the mod portal; nothing to upload."
+            exit 0
+          fi
+          curl -sS -H "Authorization: Bearer $FACTORIO_API_KEY" --form-string "mod=$NAME" \
+            https://mods.factorio.com/api/v2/mods/releases/init_upload > init.json
+          upload_url=$(jq -er '.upload_url' init.json) || { echo "::error::init_upload failed: $(jq -r '.message // .error // .' init.json)"; exit 1; }
+          curl -sS -F "file=@$ZIP" "$upload_url" > result.json
+          jq -e '.success == true' result.json > /dev/null || { echo "::error::Upload failed: $(cat result.json)"; exit 1; }
+          for attempt in 1 2 3 4 5 6; do
+            if curl -sSf "https://mods.factorio.com/api/mods/$NAME" | jq -e --arg v "$VERSION" '.latest_release.version == $v' > /dev/null; then
+              echo "$NAME $VERSION is live on the mod portal."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Uploaded, but the portal does not list $VERSION as the latest release yet."
+          exit 1
