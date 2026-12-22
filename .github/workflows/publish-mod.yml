@@ -69,11 +69,11 @@ jobs:
           curl -sS -F "file=@$ZIP" "$upload_url" > result.json
           jq -e '.success == true' result.json > /dev/null || { echo "::error::Upload failed: $(cat result.json)"; exit 1; }
           for attempt in 1 2 3 4 5 6; do
-            if curl -sSf "https://mods.factorio.com/api/mods/$NAME" | jq -e --arg v "$VERSION" '.latest_release.version == $v' > /dev/null; then
+            if curl -sSf "https://mods.factorio.com/api/mods/$NAME" | jq -e --arg v "$VERSION" '.releases[]? | select(.version == $v)' > /dev/null; then
               echo "$NAME $VERSION is live on the mod portal."
               exit 0
             fi
             sleep 10
           done
-          echo "::error::Uploaded, but the portal does not list $VERSION as the latest release yet."
+          echo "::error::Uploaded, but the portal does not list $VERSION yet."
           exit 1
